@@ -8,6 +8,10 @@ Type=simple
 User=lmcmic
 Group=lmcmic
 WorkingDirectory=/opt/lmcmic
+# Public Fraud Defense key and action used by the lmcmic.ca forms (site.config.json).
+# Values in leads.env override these.
+Environment=FRAUD_DEFENSE_SITE_KEY=6Ld40jMuAAAAAFz15jh4k3-VgRBbk1nJTt656f0i
+Environment=FRAUD_DEFENSE_ACTION=contact_form
 EnvironmentFile=-/etc/lmcmic/leads.env
 ExecStart=/opt/lmcmic/bin/node /opt/lmcmic/lead-server.mjs
 Restart=always

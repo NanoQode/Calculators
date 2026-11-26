@@ -18,6 +18,21 @@
 //   FORMSUBMIT_ENABLED   default "1": HTTPS relay through formsubmit.co, used
 //                        when no API key is set. Needs a one-time "Activate
 //                        form" click in the LEAD_NOTIFY_TO inbox.
+//
+// Google Cloud Fraud Defense (reCAPTCHA score key) on the forms:
+//   FRAUD_DEFENSE_SITE_KEY     the public key the forms use (set in the systemd unit)
+//   FRAUD_DEFENSE_ACTION       default "contact_form"; must match the token's action
+//   FRAUD_DEFENSE_PROJECT_ID + FRAUD_DEFENSE_API_KEY   Google Cloud project that owns
+//                        the key, and an API key restricted to the reCAPTCHA
+//                        Enterprise API: tokens are checked with assessments.create
+//   RECAPTCHA_SECRET_KEY       alternative: the key's legacy secret (siteverify)
+//   FRAUD_DEFENSE_REVIEW_BELOW default 0.5: emailed with a [Review] subject tag
+//   FRAUD_DEFENSE_HOLD_BELOW   default 0.2: held, not emailed one by one; held
+//                        enquiries go to the deal desk once a day as one digest
+// With neither credential set, nothing is held: tokens are passed through
+// unchecked and every email says Fraud Defense is not verifying yet. If Google
+// cannot be reached, the lead is emailed as usual (a real investor is never
+// lost to an outage) and marked "not verified".
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -32,8 +47,68 @@ const FROM = process.env.LEAD_FROM || 'lmcmic.ca investor enquiries <leads@lmcmi
 const SITE = process.env.LEAD_SITE_ORIGIN || 'https://lmcmic.ca';
 const LEADS = path.join(DATA, 'leads.jsonl');
 const OUTBOX = path.join(DATA, 'outbox.json');
+const HELD = path.join(DATA, 'held.json');
 
 fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+
+/* ------------------------------------------------------------ fraud defense */
+const FD = {
+  siteKey: process.env.FRAUD_DEFENSE_SITE_KEY || '',
+  action: process.env.FRAUD_DEFENSE_ACTION || 'contact_form',
+  project: process.env.FRAUD_DEFENSE_PROJECT_ID || '',
+  apiKey: process.env.FRAUD_DEFENSE_API_KEY || '',
+  secret: process.env.RECAPTCHA_SECRET_KEY || '',
+  reviewBelow: Number(process.env.FRAUD_DEFENSE_REVIEW_BELOW || 0.5),
+  holdBelow: Number(process.env.FRAUD_DEFENSE_HOLD_BELOW || 0.2),
+  hostname: new URL(SITE).hostname,
+  endpoint: process.env.FRAUD_DEFENSE_ENDPOINT || 'https://recaptchaenterprise.googleapis.com',
+  siteverify: process.env.RECAPTCHA_SITEVERIFY_URL || 'https://www.google.com/recaptcha/api/siteverify',
+};
+FD.method = FD.siteKey && FD.project && FD.apiKey ? 'assessment' : FD.siteKey && FD.secret ? 'siteverify' : 'none';
+let fdLast = null;
+
+async function postJson(url, init, ms = 5000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { ...init, signal: ctl.signal });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`${r.status} ${(body.error && body.error.message) || ''}`.trim());
+    return body;
+  } finally { clearTimeout(timer); }
+}
+
+// → { verdict: pass | review | hold, status, score, reasons, detail }
+async function assess(token, ip, ua, clientError) {
+  if (FD.method === 'none') return { verdict: 'pass', status: 'not_configured', detail: token ? 'token received, not checked (server credential not set)' : `no token${clientError ? ` (${clientError})` : ''}` };
+  if (!token) return { verdict: 'hold', status: 'no_token', detail: `no token${clientError ? ` (${clientError})` : ''}` };
+  let r;
+  try {
+    if (FD.method === 'assessment') {
+      const a = await postJson(`${FD.endpoint}/v1/projects/${encodeURIComponent(FD.project)}/assessments?key=${encodeURIComponent(FD.apiKey)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: { token, siteKey: FD.siteKey, expectedAction: FD.action, userIpAddress: ip, userAgent: ua } }) });
+      const t = a.tokenProperties || {}, k = a.riskAnalysis || {};
+      r = { valid: t.valid === true, invalid: t.invalidReason, action: t.action, hostname: t.hostname, score: Number(k.score), reasons: k.reasons || [], assessment: a.name };
+    } else {
+      const v = await postJson(FD.siteverify, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ secret: FD.secret, response: token, remoteip: ip }).toString() });
+      r = { valid: v.success === true, invalid: (v['error-codes'] || []).join(' '), action: v.action, hostname: v.hostname, score: Number(v.score), reasons: [] };
+    }
+  } catch (e) {
+    return { verdict: 'pass', status: 'error', detail: `not verified: Google unreachable (${e.name === 'AbortError' ? 'no answer in 5 s' : String(e.message || e).slice(0, 120)})` };
+  }
+  const out = { status: 'assessed', score: Number.isFinite(r.score) ? r.score : null, reasons: r.reasons, assessment: r.assessment };
+  if (!r.valid) return { ...out, verdict: 'hold', detail: `invalid token (${r.invalid || 'no reason given'})` };
+  if (r.action !== FD.action) return { ...out, verdict: 'hold', detail: `action "${r.action}" is not "${FD.action}"` };
+  if (r.hostname && r.hostname !== FD.hostname) return { ...out, verdict: 'hold', detail: `token issued on ${r.hostname}` };
+  if (out.score === null) return { ...out, verdict: 'review', detail: 'valid token, no score returned' };
+  const verdict = out.score < FD.holdBelow ? 'hold' : out.score < FD.reviewBelow ? 'review' : 'pass';
+  return { ...out, verdict, detail: `score ${out.score.toFixed(1)}${r.reasons.length ? ` (${r.reasons.join(', ')})` : ''}` };
+}
+
+const fdLine = (f) => !f ? '—' : f.status === 'not_configured' ? `Not verifying yet: ${f.detail}`
+  : f.status === 'error' ? f.detail : `${f.verdict === 'pass' ? 'Passed' : f.verdict === 'review' ? 'Review' : 'Held'}: ${f.detail}`;
 
 // Every field the form sends, in the order the email lists them.
 const FIELDS = [
@@ -81,18 +156,33 @@ function validate(body) {
 /* ------------------------------------------------------------ email */
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+const tableHtml = (rows) => `<table cellpadding="6" style="border-collapse:collapse;border:1px solid #e2e8f0">${rows.map(([k, v]) => `<tr><th align="left" style="background:#eff4ff;border:1px solid #e2e8f0;white-space:nowrap">${esc(k)}</th><td style="border:1px solid #e2e8f0">${esc(v)}</td></tr>`).join('')}</table>`;
+
+// m.table is the same content as label → value pairs, for relays that lay out their own table.
 function compose(rec) {
   const l = rec.lead;
-  const subject = `New investor enquiry: ${l.full_name} · ${l.allocation} · ${l.province} · call ${l.best_time}`;
+  const tag = rec.fd && rec.fd.verdict === 'review' ? `[Review: Fraud Defense ${rec.fd.detail}] ` : '';
+  const subject = `${tag}New investor enquiry: ${l.full_name} · ${l.allocation} · ${l.province} · call ${l.best_time}`;
   const rows = [['Reference', rec.id], ['Received', `${rec.received_local} (Toronto)`], ...FIELDS.map(([k, label]) => [label, l[k] || '—']),
-    ['IP address', rec.ip], ['Browser', rec.user_agent]];
+    ['IP address', rec.ip], ['Browser', rec.user_agent], ['Fraud Defense', fdLine(rec.fd)]];
   const text = [subject, '', ...rows.map(([k, v]) => `${k}: ${v}`), '',
     `The investor was sent on to ${REDIRECT} to complete the secure application.`].join('\n');
   const html = `<div style="font:14px/1.5 Arial,sans-serif;color:#0b1c30"><h2 style="font:600 18px Georgia,serif;margin:0 0 8px">New investor enquiry — lmcmic.ca</h2>
 <p style="margin:0 0 12px"><strong>${esc(l.full_name)}</strong> asked to be contacted by <strong>${esc(l.contact_method || 'phone')}</strong>, best time <strong>${esc(l.best_time)}</strong> (${esc(l.best_days || 'any weekday')}, ${esc(l.timezone || 'time zone not given')}).</p>
-<table cellpadding="6" style="border-collapse:collapse;border:1px solid #e2e8f0">${rows.map(([k, v]) => `<tr><th align="left" style="background:#eff4ff;border:1px solid #e2e8f0;white-space:nowrap">${esc(k)}</th><td style="border:1px solid #e2e8f0">${esc(v)}</td></tr>`).join('')}</table>
+${tableHtml(rows)}
 <p style="color:#44474c">The investor was redirected to ${esc(REDIRECT)} to complete the secure application.</p></div>`;
-  return { subject, text, html, replyTo: l.email };
+  return { subject, text, html, replyTo: l.email, table: Object.fromEntries(rows) };
+}
+
+// One email a day listing what Fraud Defense held back, so a real investor caught by it can still be called.
+function composeDigest(items) {
+  const subject = `lmcmic.ca: ${items.length} enquir${items.length === 1 ? 'y' : 'ies'} held by Fraud Defense as likely spam`;
+  const rows = items.slice(0, 100).map((r) => [`${r.id} · ${r.received_local}`,
+    `${r.lead.full_name} · ${r.lead.email} · ${r.lead.phone} · ${r.lead.province} · ${r.lead.allocation} — ${fdLine(r.fd)}`]);
+  const note = 'These were not emailed one by one because Fraud Defense judged them likely automated. Full records are in /var/lib/lmcmic/leads.jsonl on the server. If one is a real investor, reply to them directly.';
+  const text = [subject, '', ...rows.map(([k, v]) => `${k}: ${v}`), '', note].join('\n');
+  const html = `<div style="font:14px/1.5 Arial,sans-serif;color:#0b1c30"><h2 style="font:600 18px Georgia,serif;margin:0 0 8px">${esc(subject)}</h2>${tableHtml(rows)}<p style="color:#44474c">${esc(note)}</p></div>`;
+  return { subject, text, html, replyTo: undefined, table: { ...Object.fromEntries(rows), Note: note } };
 }
 
 async function viaResend(m) {
@@ -110,17 +200,14 @@ async function viaPostmark(m) {
 async function viaSendgrid(m) {
   const fromEmail = (FROM.match(/<([^>]+)>/) || [, FROM])[1];
   const r = await fetch('https://api.sendgrid.com/v3/mail/send', { method: 'POST', headers: { Authorization: `Bearer ${process.env.SENDGRID_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ personalizations: [{ to: [{ email: NOTIFY_TO }] }], from: { email: fromEmail, name: 'lmcmic.ca' }, reply_to: { email: m.replyTo },
+    body: JSON.stringify({ personalizations: [{ to: [{ email: NOTIFY_TO }] }], from: { email: fromEmail, name: 'lmcmic.ca' }, reply_to: m.replyTo ? { email: m.replyTo } : undefined,
       subject: m.subject, content: [{ type: 'text/plain', value: m.text }, { type: 'text/html', value: m.html }] }) });
   if (!r.ok) throw new Error(`sendgrid ${r.status} ${await r.text()}`);
   return 'sendgrid';
 }
-async function viaFormSubmit(m, rec) {
+async function viaFormSubmit(m) {
   // FormSubmit lays the fields out as its own table; keys become row labels.
-  const payload = { _subject: m.subject, _template: 'table', _captcha: 'false', _replyto: m.replyTo, Reference: rec.id, Received: `${rec.received_local} (Toronto)` };
-  for (const [k, label] of FIELDS) payload[label] = rec.lead[k] || '—';
-  payload['IP address'] = rec.ip;
-  payload.Browser = rec.user_agent;
+  const payload = { _subject: m.subject, _template: 'table', _captcha: 'false', ...(m.replyTo ? { _replyto: m.replyTo } : {}), ...m.table };
   const r = await fetch(`https://formsubmit.co/ajax/${encodeURIComponent(NOTIFY_TO)}`, { method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', Origin: SITE, Referer: `${SITE}/contact/` }, body: JSON.stringify(payload) });
   const body = await r.json().catch(() => ({}));
@@ -141,13 +228,27 @@ const readOutbox = () => { try { return JSON.parse(fs.readFileSync(OUTBOX, 'utf8
 const writeOutbox = (q) => { fs.writeFileSync(OUTBOX + '.tmp', JSON.stringify(q, null, 1), { mode: 0o600 }); fs.renameSync(OUTBOX + '.tmp', OUTBOX); };
 let lastDelivery = null;
 
-async function deliver(rec) {
-  const [name, fn] = transport();
+async function deliver(rec, message = compose(rec)) {
+  const [, fn] = transport();
   if (!fn) throw new Error('no email transport configured');
-  const used = await fn(compose(rec), rec);
+  const used = await fn(message);
   lastDelivery = { at: new Date().toISOString(), via: used, ok: true };
   return used;
 }
+
+/* ------------------------------------------------------------ held digest */
+const readHeld = () => { try { return JSON.parse(fs.readFileSync(HELD, 'utf8')); } catch { return { last_sent: null, items: [] }; } };
+const writeHeld = (h) => { fs.writeFileSync(HELD + '.tmp', JSON.stringify(h, null, 1), { mode: 0o600 }); fs.renameSync(HELD + '.tmp', HELD); };
+
+async function sendHeldDigest(force = false) {
+  const h = readHeld();
+  if (!h.items.length) return;
+  if (!force && h.last_sent && Date.now() - Date.parse(h.last_sent) < 24 * 3600_000) return;
+  await deliver(null, composeDigest(h.items));
+  log('held digest emailed:', h.items.length, 'enquiries');
+  writeHeld({ last_sent: new Date().toISOString(), items: [] });
+}
+setInterval(() => sendHeldDigest().catch((e) => log('held digest error', e.message)), 60 * 60_000).unref();
 
 async function flushOutbox() {
   const q = readOutbox();
@@ -188,7 +289,8 @@ function readBody(req, limit = 32_768) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (req.method === 'GET' && url.pathname === '/api/health') {
-    return send(res, 200, { ok: true, transport: transport()[0], notify: NOTIFY_TO.replace(/^(.).*(@.*)$/, '$1***$2'), queued: readOutbox().length, lastDelivery });
+    return send(res, 200, { ok: true, transport: transport()[0], notify: NOTIFY_TO.replace(/^(.).*(@.*)$/, '$1***$2'), queued: readOutbox().length, lastDelivery,
+      fraudDefense: { method: FD.method, siteKey: Boolean(FD.siteKey), action: FD.action, reviewBelow: FD.reviewBelow, holdBelow: FD.holdBelow, held: readHeld().items.length, last: fdLast } });
   }
   if (url.pathname !== '/api/lead') return send(res, 404, { ok: false, error: 'Not found' });
   if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'Method not allowed' }, { Allow: 'POST' });
@@ -222,8 +324,18 @@ const server = http.createServer(async (req, res) => {
     received_local: now.toLocaleString('en-CA', { timeZone: 'America/Toronto', dateStyle: 'medium', timeStyle: 'short' }),
     ip, user_agent: clean(req.headers['user-agent'], 400), lead,
   };
+  rec.fd = await assess(clean(body.fd_token, 4000), ip, rec.user_agent, clean(body.fd_error, 80));
+  fdLast = { at: rec.received_at, status: rec.fd.status, verdict: rec.fd.verdict, score: rec.fd.score ?? null };
   fs.appendFileSync(LEADS, JSON.stringify(rec) + '\n', { mode: 0o600 });
-  log('lead', rec.id, lead.province, lead.allocation, lead.form_id);
+  log('lead', rec.id, lead.province, lead.allocation, lead.form_id, `fd=${rec.fd.verdict}/${rec.fd.status}`, rec.fd.score ?? '');
+
+  // Held: kept on file and listed in the daily digest. The visitor sees the
+  // same success either way, so automated senders learn nothing.
+  if (rec.fd.verdict === 'hold') {
+    const h = readHeld(); h.items.push(rec); writeHeld(h);
+    log('held', rec.id, rec.fd.detail);
+    return wantsJson ? send(res, 200, { ok: true, id: rec.id, redirect: REDIRECT }) : (res.writeHead(303, { Location: REDIRECT, 'Cache-Control': 'no-store' }), res.end());
+  }
 
   // Email in the background so the investor is never kept waiting on a relay.
   deliver(rec).then((via) => log('emailed', rec.id, 'via', via)).catch((e) => {
@@ -237,4 +349,4 @@ const server = http.createServer(async (req, res) => {
   res.end();
 });
 
-server.listen(PORT, '127.0.0.1', () => log(`lmcmic lead endpoint on 127.0.0.1:${PORT}, transport=${transport()[0]}, notify=${NOTIFY_TO}`));
+server.listen(PORT, '127.0.0.1', () => log(`lmcmic lead endpoint on 127.0.0.1:${PORT}, transport=${transport()[0]}, notify=${NOTIFY_TO}, fraud-defense=${FD.method}`));

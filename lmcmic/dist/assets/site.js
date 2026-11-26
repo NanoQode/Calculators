@@ -176,9 +176,50 @@
     store.set("lmc-touch", touch);
   }
 
+  /* ---------- Google Cloud Fraud Defense (reCAPTCHA score key) on the lead forms.
+     The script loads only when a form comes near the viewport or is touched, so
+     other pages, and the first paint of these, carry none of its weight. A token is
+     requested at submit (tokens expire after two minutes) and checked by the server. */
+  var fd = { key: "", loading: null };
+  var fdLoad = function () {
+    if (!fd.key) return Promise.reject(new Error("no key"));
+    if (!fd.loading) {
+      fd.loading = new Promise(function (resolve, reject) {
+        var s = document.createElement("script");
+        s.src = "https://www.google.com/recaptcha/enterprise.js?render=" + encodeURIComponent(fd.key);
+        s.async = true;
+        s.onload = function () { window.grecaptcha.enterprise.ready(resolve); };
+        s.onerror = function () { fd.loading = null; reject(new Error("script blocked")); };
+        document.head.appendChild(s);
+      });
+    }
+    return fd.loading;
+  };
+  var fdToken = function (action) {
+    if (!fd.key) return Promise.resolve({});
+    var token = fdLoad().then(function () { return window.grecaptcha.enterprise.execute(fd.key, { action: action }); })
+      .then(function (t) { return { fd_token: t }; });
+    var timeout = new Promise(function (resolve) { setTimeout(function () { resolve({ fd_error: "timeout" }); }, 6000); });
+    return Promise.race([token, timeout]).catch(function (e) { return { fd_error: String((e && e.message) || e).slice(0, 80) }; });
+  };
+  var fdWatch = function (form) {
+    if (!fd.key) return;
+    var go = function () { fdLoad().catch(function () { /* retried at submit */ }); };
+    form.addEventListener("focusin", go, { once: true });
+    if ("IntersectionObserver" in window) {
+      var io = new IntersectionObserver(function (es) {
+        if (es.some(function (x) { return x.isIntersecting; })) { io.disconnect(); go(); }
+      }, { rootMargin: "600px 0px" });
+      io.observe(form);
+    } else { go(); }
+  };
+
   /* ---------- lead forms */
   var tz = ""; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) { /* old browser */ }
   $$("[data-lead-form]").forEach(function (form) {
+    fd.key = fd.key || form.getAttribute("data-fd-key") || "";
+    var fdAction = form.getAttribute("data-fd-action") || "contact_form";
+    fdWatch(form);
     var started = new Date().toISOString();
     var set = function (n, v) { var el = form.elements[n]; if (el) el.value = v || ""; };
     set("page_url", location.href); set("page_title", document.title); set("timezone", tz); set("started_at", started);
@@ -204,7 +245,11 @@
       new FormData(form).forEach(function (v, k) { data[k] = v; });
       btn.disabled = true; btn.classList.add("opacity-70");
       label.textContent = "Sending to the investor desk…";
-      fetch(form.action, { method: "POST", headers: { "Content-Type": "application/json", "Accept": "application/json" }, body: JSON.stringify(data) })
+      fdToken(fdAction)
+        .then(function (extra) {
+          for (var k in extra) data[k] = extra[k];
+          return fetch(form.action, { method: "POST", headers: { "Content-Type": "application/json", "Accept": "application/json" }, body: JSON.stringify(data) });
+        })
         .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
         .then(function (res) {
           if (!res.ok || !res.body.ok) throw new Error((res.body && res.body.error) || "We could not send your enquiry.");

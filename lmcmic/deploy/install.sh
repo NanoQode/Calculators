@@ -65,6 +65,9 @@ fi
 systemctl reload nginx
 ls -1t "$CONF".bak-* 2>/dev/null | tail -n +6 | xargs -r rm -f
 
+# ---- Fraud Defense credential helper (sudo lmcmic-fraud-key)
+install -m 755 "$WORK/deploy/lmcmic-fraud-key.sh" /usr/local/sbin/lmcmic-fraud-key
+
 # ---- certificate watcher
 install -m 755 "$WORK/deploy/lmcmic-cert.sh" /usr/local/sbin/lmcmic-cert
 echo "*/5 * * * * root /usr/local/sbin/lmcmic-cert" > /etc/cron.d/lmcmic-cert

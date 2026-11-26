@@ -57,6 +57,17 @@ contact, time zone**, message, consent, page, referrer, UTM/click IDs) to
 `https://app.lendmaxcapital.ca/investor-start`. Failed sends are retried from
 an outbox for 24 hours.
 
+Both lead forms (home and contact) are protected by Google Cloud Fraud Defense
+(reCAPTCHA score key `6Ld40jMuAAAAAFz15jh4k3-VgRBbk1nJTt656f0i`, action
+`contact_form`). The script loads only when a form nears the viewport; a token
+is taken at submit and checked by the server with `assessments.create`. Score
+0.5 and up is emailed as usual, below 0.5 the email is tagged `[Review]`, and
+below 0.2 (or with no, invalid or mismatched token) the enquiry is held: stored,
+not emailed one by one, and listed in a daily digest to deals@. If Google
+cannot be reached the lead is emailed and marked "not verified". The server
+needs the Google Cloud project ID and an API key: run `sudo lmcmic-fraud-key`
+on the server. Until then tokens pass through unchecked.
+
 Outbound SMTP is blocked on the host, so email goes over HTTPS: set
 `RESEND_API_KEY`, `POSTMARK_TOKEN` or `SENDGRID_API_KEY` in
 `/etc/lmcmic/leads.env`; without one it relays through formsubmit.co, which

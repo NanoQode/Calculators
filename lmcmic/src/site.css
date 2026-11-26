@@ -88,3 +88,8 @@
     .prose-lmc { max-width: none; }
   }
 }
+
+/* Fraud Defense badge: hidden, with the required notice printed under each protected form
+   instead. Outside the layers because Tailwind drops layered rules for classes that only
+   Google's script adds to the page. */
+.grecaptcha-badge { visibility: hidden; }
